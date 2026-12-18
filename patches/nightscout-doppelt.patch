@@ -1,0 +1,540 @@
+diff --git a/lib/client/extra-display.js b/lib/client/extra-display.js
+new file mode 100644
+index 0000000..d6dde42
+--- /dev/null
++++ b/lib/client/extra-display.js
+@@ -0,0 +1,88 @@
++'use strict';
++
++// Display helpers for two personal additions. They only format values for the
++// screen. They never change stored data, alarms or calculations.
++//
++// 1. DUAL_UNITS: show the glucose value in the other unit as well.
++// 2. Meal energy: show kcal and kJ that the uploader (AAPS) sends with a meal.
++
++var consts = require('../constants');
++
++var KJ_PER_KCAL = 4.184;
++
++function positive (value) {
++  var number = Number(value);
++  return Number.isFinite(number) && number > 0 ? number : null;
++}
++
++function isMmol (units) {
++  return String(units || '').toLowerCase().includes('mmol');
++}
++
++// The glucose value in the unit that is NOT the display unit, with its unit.
++// Returns '' for values that are not a real reading (error codes, LOW, HIGH).
++function otherUnitText (mgdl, displayUnits) {
++  var value = positive(mgdl);
++  if (value === null || value < 40 || value > 400) {
++    return '';
++  }
++  if (isMmol(displayUnits)) {
++    return Math.round(value) + ' mg/dL';
++  }
++  return (Math.round(value / consts.MMOL_TO_MGDL * 10) / 10).toFixed(1) + ' mmol/L';
++}
++
++// kcal and kJ of a meal. If only one of them was sent, the other is converted
++// (1 kcal = 4.184 kJ). Nothing is estimated from carbs, protein or fat.
++function mealEnergy (treatment) {
++  if (!treatment) {
++    return null;
++  }
++  var kcal = positive(treatment.kcal);
++  var kj = positive(treatment.kj);
++  if (kcal === null && kj === null) {
++    return null;
++  }
++  if (kcal === null) {
++    kcal = kj / KJ_PER_KCAL;
++  }
++  if (kj === null) {
++    kj = kcal * KJ_PER_KCAL;
++  }
++  return { kcal: Math.round(kcal), kj: Math.round(kj) };
++}
++
++function energyText (energy) {
++  return energy ? energy.kcal + ' kcal (' + energy.kj + ' kJ)' : '';
++}
++
++// Label next to a meal in the chart. A meal with only carbs keeps the old
++// label ("45 g"). With protein or fat each value gets a short name, because
++// "45 g / 20 g / 15 g" does not say which is which.
++function mealLabel (treatment, translate) {
++  var carbs = positive(treatment.carbs);
++  var protein = positive(treatment.protein);
++  var fat = positive(treatment.fat);
++  if (protein === null && fat === null) {
++    return carbs === null ? '' : Math.round(carbs) + ' g';
++  }
++  // English has no entry for these keys, so a missing translation falls back
++  // to the short English name instead of showing the key.
++  function shortName (key, english) {
++    var text = translate(key);
++    return text && text !== key ? text : english;
++  }
++  var parts = [];
++  if (carbs !== null) parts.push(Math.round(carbs) + ' ' + shortName('Carbs (short)', 'C'));
++  if (protein !== null) parts.push(Math.round(protein) + ' ' + shortName('Protein (short)', 'P'));
++  if (fat !== null) parts.push(Math.round(fat) + ' ' + shortName('Fat (short)', 'F'));
++  return parts.join(' / ');
++}
++
++module.exports = {
++  KJ_PER_KCAL: KJ_PER_KCAL
++  , otherUnitText: otherUnitText
++  , mealEnergy: mealEnergy
++  , energyText: energyText
++  , mealLabel: mealLabel
++};
+diff --git a/lib/client/index.js b/lib/client/index.js
+index 085f947..1e338e3 100644
+--- a/lib/client/index.js
++++ b/lib/client/index.js
+@@ -13,6 +13,7 @@ var levels = require('../levels');
+ const alarmDirection = require('../alarm-direction');
+ var times = require('../times');
+ var receiveDData = require('./receiveddata');
++var extraDisplay = require('./extra-display');
+ 
+ var brushing = false;
+ var secondsClockTimer;
+@@ -224,6 +225,7 @@ client.load = function load (serverSettings, callback) {
+   var container = $('.container')
+     , bgStatus = $('.bgStatus')
+     , currentBG = $('.bgStatus .currentBG')
++    , secondBG = $('.bgStatus .secondBG')
+     , majorPills = $('.bgStatus .majorPills')
+     , minorPills = $('.bgStatus .minorPills')
+     , statusPills = $('.status .statusPills')
+@@ -583,9 +585,17 @@ client.load = function load (serverSettings, callback) {
+         currentBG.text(scaleBg(value));
+       }
+ 
++      updateSecondBG(value);
+       adjustCurrentSGVClasses(value, isCurrent);
+     }
+ 
++    // DUAL_UNITS: the current value in the other unit, smaller, under the big number.
++    function updateSecondBG (value) {
++      var text = client.settings.dualUnits ? extraDisplay.otherUnitText(value, client.settings.units) : '';
++      secondBG.text(text);
++      secondBG.prop('hidden', !text);
++    }
++
+     function mergeDeviceStatus (retro, ddata) {
+       if (!retro) {
+         return ddata;
+diff --git a/lib/client/renderer.js b/lib/client/renderer.js
+index ca9fb31..5cf618d 100644
+--- a/lib/client/renderer.js
++++ b/lib/client/renderer.js
+@@ -2,6 +2,7 @@
+ 
+ var times = require('../times');
+ var consts = require('../constants');
++var extraDisplay = require('./extra-display');
+ var html = require('../utils/html');
+ var treatmentTime = require('./treatmenttime');
+ var drawModernChart = require('./modern-chart');
+@@ -238,6 +239,13 @@ function init (client, d3) {
+     }
+ 
+ 
++    // DUAL_UNITS: " (6.2 mmol/L)" after a value shown in mg/dL, and the other way round.
++    function otherUnitSuffix (d) {
++      if (!client.settings.dualUnits || !d) return '';
++      var text = extraDisplay.otherUnitText(d.mgdl, client.settings.units);
++      return text ? ' (' + e(text) + ')' : '';
++    }
++
+     function focusCircleTooltip (event, d, fromColumn) {
+       if (d.type !== 'sgv' && d.type !== 'mbg' && d.type !== 'forecast') {
+         return;
+@@ -253,7 +261,7 @@ function init (client, d3) {
+       var rawbgInfo = getRawbgInfo(d);
+ 
+       client.tooltip.style('display', 'block');
+-      client.tooltip.html('<strong>' + translate('BG') + ':</strong> ' + e(client.sbx.scaleEntry(d)) +
++      client.tooltip.html('<strong>' + translate('BG') + ':</strong> ' + e(client.sbx.scaleEntry(d)) + otherUnitSuffix(d) +
+           (d.type === 'mbg' ? '<br/><strong>' + translate('Device') + ': </strong>' + e(d.device) : '') +
+           (d.type === 'forecast' && d.forecastType ? '<br/><strong>' + translate('Forecast Type') + ': </strong>' + e(d.forecastType) : '') +
+           (rawbgInfo.value ? '<br/><strong>' + translate('Raw BG') + ':</strong> ' + e(rawbgInfo.value) : '') +
+@@ -293,7 +301,7 @@ function init (client, d3) {
+           var forecastTime = Number.isFinite(p.forecastMills) ? p.forecastMills : p.mills;
+           if (forecastTime !== time) meta = [meta, client.formatTime(new Date(forecastTime))].filter(Boolean).join(' · ');
+         }
+-        return '<div class="modern-tooltip-row"><strong>' + e(label) + '</strong><span>' + e(client.sbx.scaleEntry(p)) + '</span></div>' +
++        return '<div class="modern-tooltip-row"><strong>' + e(label) + '</strong><span>' + e(client.sbx.scaleEntry(p)) + otherUnitSuffix(p) + '</span></div>' +
+           (meta ? '<div class="modern-tooltip-meta">' + e(meta) + '</div>' : '');
+       });
+       var displayUnits = client.settings.units === 'mmol' ? 'mmol/L' : 'mg/dL';
+@@ -724,16 +732,9 @@ function init (client, d3) {
+     arc_data[0].outlineOnly = !treatment.carbs;
+     arc_data[2].outlineOnly = !treatment.insulin;
+ 
+-    if (treatment.carbs > 0) {
+-      arc_data_1_elements.push(Math.round(treatment.carbs) + ' g');
+-    }
+-
+-    if (treatment.protein > 0) {
+-      arc_data_1_elements.push(Math.round(treatment.protein) + ' g');
+-    }
+-
+-    if (treatment.fat > 0) {
+-      arc_data_1_elements.push(Math.round(treatment.fat) + ' g');
++    var mealLabel = extraDisplay.mealLabel(treatment, translate);
++    if (mealLabel) {
++      arc_data_1_elements.push(mealLabel);
+     }
+ 
+     arc_data[1].element = arc_data_1_elements.join(' / ');
+@@ -850,6 +851,7 @@ function init (client, d3) {
+           (treatment.carbs ? '<strong>' + translate('Carbs') + ':</strong> ' + e(treatment.carbs) + '<br/>' : '') +
+           (treatment.protein ? '<strong>' + translate('Protein') + ':</strong> ' + e(treatment.protein) + '<br/>' : '') +
+           (treatment.fat ? '<strong>' + translate('Fat') + ':</strong> ' + e(treatment.fat) + '<br/>' : '') +
++          (extraDisplay.mealEnergy(treatment) ? '<strong>' + translate('Energy') + ':</strong> ' + e(extraDisplay.energyText(extraDisplay.mealEnergy(treatment))) + '<br/>' : '') +
+           (treatment.absorptionTime > 0 ? '<strong>' + translate('Absorption Time') + ':</strong> ' + (Math.round(treatment.absorptionTime / 60.0 * 10) / 10) + 'h' + '<br/>' : '') +
+           (treatment.insulin ? '<strong>' + translate('Insulin') + ':</strong> ' + utils.toRoundedStr(treatment.insulin, 2) + '<br/>' : '') +
+           (treatment.enteredinsulin ? '<strong>' + translate('Combo Bolus') + ':</strong> ' + e(treatment.enteredinsulin) + 'U, ' + e(treatment.splitNow) + '% : ' + e(treatment.splitExt) + '%, ' + translate('Duration') + ': ' + e(treatment.duration) + '<br/>' : '') +
+diff --git a/lib/report/daily-distribution.js b/lib/report/daily-distribution.js
+index 22b23f6..6dfebda 100644
+--- a/lib/report/daily-distribution.js
++++ b/lib/report/daily-distribution.js
+@@ -73,7 +73,8 @@ module.exports = function dailyDistribution(host, values, translate, d3) {
+     $('<summary>').text(translate('Details')).appendTo(details);
+     if (hasMacros) {
+       $('<p class="daily-macro-totals">').text(translate('Total protein') + ': ' + grams(values.protein) + ' g · ' +
+-        translate('Total fat') + ': ' + grams(values.fat) + ' g').appendTo(details);
++        translate('Total fat') + ': ' + grams(values.fat) + ' g' +
++        (values.kcal > 0 ? ' · ' + translate('Total energy') + ': ' + Math.round(values.kcal) + ' kcal (' + Math.round(values.kj) + ' kJ)' : '')).appendTo(details);
+     }
+     if (hasComparison) {
+       const track = $('<div class="daily-carbs-track" aria-hidden="true">').appendTo(details);
+diff --git a/lib/report/reportclient.js b/lib/report/reportclient.js
+index 322cb1e..41f765c 100644
+--- a/lib/report/reportclient.js
++++ b/lib/report/reportclient.js
+@@ -1,5 +1,6 @@
+ var htmlUtils = require('../utils/html');
+ var displaySettings = require('../display-settings');
++var extraDisplay = require('../client/extra-display');
+ 
+ var init = function init () {
+   'use strict';
+@@ -934,6 +935,8 @@ var init = function init () {
+       data.dailyCarbs = 0;
+       data.dailyProtein = 0;
+       data.dailyFat = 0;
++      data.dailyKcal = 0;
++      data.dailyKj = 0;
+ 
+       data.treatments.forEach(function(d) {
+         if (parseFloat(d.insulin) > maxInsulinValue) {
+@@ -951,6 +954,11 @@ var init = function init () {
+         if (d.fat) {
+           data.dailyFat += Number(d.fat);
+         }
++        var energy = extraDisplay.mealEnergy(d);
++        if (energy) {
++          data.dailyKcal += energy.kcal;
++          data.dailyKj += energy.kj;
++        }
+       });
+       if (data.dailyCarbs > maxDailyCarbsValue) {
+         maxDailyCarbsValue = data.dailyCarbs;
+diff --git a/lib/report_plugins/daytoday.js b/lib/report_plugins/daytoday.js
+index d79b387..3176e47 100644
+--- a/lib/report_plugins/daytoday.js
++++ b/lib/report_plugins/daytoday.js
+@@ -116,6 +116,8 @@ daytoday.report = function report_daytoday (datastorage, sorteddaystoshow, optio
+   var carbsSum = 0;
+   var proteinSum = 0;
+   var fatSum = 0;
++  var kcalSum = 0;
++  var kjSum = 0;
+ 
+   // Keep the Loop measurements separate: the two amounts can have different
+   // timestamps. Build the indexes once for the report, never on pointer moves.
+@@ -156,6 +158,8 @@ daytoday.report = function report_daytoday (datastorage, sorteddaystoshow, optio
+   var carbsAverage = carbsSum / datastorage.alldays;
+   var proteinAverage = proteinSum / datastorage.alldays;
+   var fatAverage = fatSum / datastorage.alldays;
++  var kcalAverage = kcalSum / datastorage.alldays;
++  var kjAverage = kjSum / datastorage.alldays;
+ 
+   if (options.insulindistribution) {
+     var insulinAverage = function (value, digits, unit) { return Number.isFinite(value) ? value.toFixed(digits) + unit : '—'; };
+@@ -166,6 +170,9 @@ daytoday.report = function report_daytoday (datastorage, sorteddaystoshow, optio
+     html += '<b>' + translate('Carbs average') + ':</b> ' + carbsAverage.toFixed(0) + 'g&nbsp; ';
+     html += '<b>' + translate('Protein average') + ':</b> ' + proteinAverage.toFixed(0) + 'g&nbsp; ';
+     html += '<b>' + translate('Fat average') + ':</b> ' + fatAverage.toFixed(0) + 'g';
++    if (kcalAverage > 0) {
++      html += '&nbsp; <b>' + translate('Energy average') + ':</b> ' + kcalAverage.toFixed(0) + ' kcal (' + kjAverage.toFixed(0) + ' kJ)';
++    }
+     $('#daytodaycharts').append(html);
+   }
+ 
+@@ -1000,6 +1007,7 @@ daytoday.report = function report_daytoday (datastorage, sorteddaystoshow, optio
+         basal: totalBasalInsulin, bolus: bolusInsulin, baseBasal: baseBasalInsulin,
+         positiveTemps: positiveTemps, negativeTemps: negativeTemps,
+         carbs: data.dailyCarbs, protein: data.dailyProtein, fat: data.dailyFat,
++        kcal: data.dailyKcal, kj: data.dailyKj,
+         maxCarbs: options.maxDailyCarbsValue
+       }, translate, d3);
+     }
+@@ -1011,6 +1019,8 @@ daytoday.report = function report_daytoday (datastorage, sorteddaystoshow, optio
+     carbsSum += data.dailyCarbs;
+     proteinSum += data.dailyProtein;
+     fatSum += data.dailyFat;
++    kcalSum += data.dailyKcal || 0;
++    kjSum += data.dailyKj || 0;
+ 
+     appendProfileSwitch(context, {
+       //eventType: 'Profile Switch'
+diff --git a/lib/settings.js b/lib/settings.js
+index 8bfcad5..8a33ceb 100644
+--- a/lib/settings.js
++++ b/lib/settings.js
+@@ -73,6 +73,7 @@ function init () {
+     , obscured: ''
+     , obscureDeviceProvenance: ''
+     , authenticationPromptOnLoad: false
++    , dualUnits: false
+   };
+ 
+   var secureSettings = [
+@@ -114,6 +115,7 @@ function init () {
+     , authFailDelay: mapNumber
+     , adminNotifiesEnabled: mapTruthy
+     , authenticationPromptOnLoad: mapTruthy
++    , dualUnits: mapTruthy
+   };
+ 
+   function filterObj(obj, secureKeys) {
+diff --git a/static/css/main.css b/static/css/main.css
+index f12f4f6..b4eec5f 100644
+--- a/static/css/main.css
++++ b/static/css/main.css
+@@ -325,6 +325,26 @@ a, a:visited, a:link {
+   text-decoration: line-through;
+ }
+ 
++/* DUAL_UNITS: the value in the other unit, under the big number */
++.bgStatus .secondBG {
++  display: block;
++  font-size: 30px;
++  line-height: 34px;
++  text-decoration: line-through;
++}
++
++.bgStatus .secondBG[hidden] {
++  display: none;
++}
++
++.bgStatus.current .secondBG {
++  text-decoration: none;
++}
++
++.alarming-timeago .bgStatus.current .secondBG {
++  text-decoration: line-through;
++}
++
+ .status {
+   color: #808080;
+   font-size: 100px;
+diff --git a/static/css/modern.css b/static/css/modern.css
+index c9ebf1b..50b5c99 100644
+--- a/static/css/modern.css
++++ b/static/css/modern.css
+@@ -228,6 +228,7 @@ html.palette-high-contrast.modern-ui .modern-dashboard .pill.warn:not(.direction
+ .modern-ui .modern-dashboard .pill.rawbg { vertical-align: middle; font-size: 14px; }
+ /* Keep black text legible even before the shared palette has loaded. */
+ .modern-ui .alarming .modern-glucose-unit { color: inherit; }
++.modern-ui .bgStatus .secondBG { margin-top: 2px; font-size: 20px; line-height: 1.2; font-weight: 500; text-align: right; }
+ .modern-ui .alarming .bgButton { border-color: #e5e9ef; color: #000; }
+ .modern-ui .alarming.urgent .bgButton { background: var(--ns-urgent, red); }
+ .modern-ui .alarming.warning .bgButton { background: var(--ns-warning, yellow); }
+@@ -368,6 +369,7 @@ html.palette-high-contrast.modern-ui .modern-dashboard .pill.warn:not(.direction
+   .modern-ui #currentTime { font-size: 20px; font-weight: 600; letter-spacing: -.025em; text-align: left; }
+   .modern-ui .bgButton { justify-self: center; padding: 4px; }
+   .modern-ui .modern-glucose-unit { text-align: center; }
++  .modern-ui .bgStatus .secondBG { text-align: center; font-size: 18px; }
+   .modern-ui .bgStatus .currentBG { font-size: clamp(72px, 20vw, 104px); }
+   .modern-ui .bgStatus .currentBG.bg-limit,
+   .modern-ui .bgStatus .currentBG.icon-hourglass { font-size: 64px; }
+diff --git a/tests/extra-display.test.js b/tests/extra-display.test.js
+new file mode 100644
+index 0000000..cc7f7fa
+--- /dev/null
++++ b/tests/extra-display.test.js
+@@ -0,0 +1,140 @@
++'use strict';
++
++require('should');
++var createSecureDOM = require('./fixtures/secure-jsdom').createSecureDOM;
++var domGlobals = require('./fixtures/dom-globals');
++var extra = require('../lib/client/extra-display');
++
++describe('extra display: second glucose unit (DUAL_UNITS)', function () {
++  it('shows mmol/L when the display unit is mg/dl', function () {
++    extra.otherUnitText(112, 'mg/dl').should.equal('6.2 mmol/L');
++    extra.otherUnitText(100, 'mg/dl').should.equal('5.6 mmol/L');
++  });
++
++  it('shows mg/dL when the display unit is mmol', function () {
++    extra.otherUnitText(112, 'mmol').should.equal('112 mg/dL');
++  });
++
++  it('shows nothing for LOW, HIGH and error codes', function () {
++    extra.otherUnitText(39, 'mg/dl').should.equal('');
++    extra.otherUnitText(5, 'mg/dl').should.equal('');
++    extra.otherUnitText(401, 'mg/dl').should.equal('');
++    extra.otherUnitText(undefined, 'mg/dl').should.equal('');
++  });
++
++  it('shows the limits 40 and 400', function () {
++    extra.otherUnitText(40, 'mg/dl').should.equal('2.2 mmol/L');
++    extra.otherUnitText(400, 'mg/dl').should.equal('22.2 mmol/L');
++  });
++});
++
++describe('extra display: meal energy', function () {
++  it('uses kcal and kJ as sent', function () {
++    extra.mealEnergy({ kcal: 520, kj: 2180 }).should.eql({ kcal: 520, kj: 2180 });
++  });
++
++  it('converts kcal to kJ when only kcal was sent', function () {
++    extra.mealEnergy({ kcal: 500 }).should.eql({ kcal: 500, kj: 2092 });
++  });
++
++  it('converts kJ to kcal when only kJ was sent', function () {
++    extra.mealEnergy({ kj: 2092 }).should.eql({ kcal: 500, kj: 2092 });
++  });
++
++  it('estimates nothing from carbs, protein or fat', function () {
++    (extra.mealEnergy({ carbs: 50, protein: 20, fat: 10 }) === null).should.be.true();
++    (extra.mealEnergy({ kcal: 0, kj: 0 }) === null).should.be.true();
++  });
++});
++
++describe('extra display: meal label in the chart', function () {
++  function translate (key) {
++    return { 'Carbs (short)': 'KH', 'Protein (short)': 'E', 'Fat (short)': 'F' }[key] || key;
++  }
++
++  it('keeps the old label for carbs only', function () {
++    extra.mealLabel({ carbs: 45 }, translate).should.equal('45 g');
++  });
++
++  it('names each value when protein or fat is there', function () {
++    extra.mealLabel({ carbs: 45, protein: 20, fat: 15 }, translate).should.equal('45 KH / 20 E / 15 F');
++    extra.mealLabel({ carbs: 45, fat: 15 }, translate).should.equal('45 KH / 15 F');
++  });
++
++  it('uses short English names when there is no translation', function () {
++    extra.mealLabel({ carbs: 45, protein: 20, fat: 15 }, function (key) { return key; }).should.equal('45 C / 20 P / 15 F');
++  });
++
++  it('is empty without carbs, protein and fat', function () {
++    extra.mealLabel({ insulin: 2 }, translate).should.equal('');
++  });
++});
++
++describe('extra display in the chart tooltips', function () {
++  var env;
++  var state;
++  var priorD3;
++  var d3;
++
++  beforeEach(function () {
++    priorD3 = global.d3;
++    d3 = global.d3 = require('./fixtures/d3');
++    delete global.window;
++    delete global.document;
++    env = createSecureDOM('<!DOCTYPE html><html><body></body></html>');
++    state = domGlobals.installDomGlobals(env);
++  });
++
++  afterEach(function () {
++    delete require.cache[require.resolve('../lib/client/renderer')];
++    if (priorD3 === undefined) delete global.d3;
++    else global.d3 = priorD3;
++    domGlobals.restoreDomGlobals(state);
++  });
++
++  function setup (dualUnits) {
++    var tooltip = d3.select(env.document.body).append('div').append('div').attr('id', 'tooltip');
++    var svg = d3.select(env.document.body).append('svg');
++    var client = {
++      careportal: { resolveEventName: function (value) { return value; } }
++      , chart: {
++        basals: svg.append('g')
++        , drag: svg.append('g')
++        , focus: svg.append('g')
++        , prevChartWidth: 900
++        , xScale: function () { return 0; }
++        , yScale: function () { return 0; }
++      }
++      , ddata: { profile: { getUnits: function () { return 'mg/dl'; } } }
++      , editMode: false
++      , focusRangeMS: 1
++      , formatTime: function () { return '12:00'; }
++      , sbx: { scaleEntry: function (d) { return d.mgdl; } }
++      , settings: { units: 'mg/dl', dualUnits: dualUnits, thresholds: { bgHigh: 260, bgTargetTop: 180, bgTargetBottom: 80, bgLow: 55 } }
++      , tooltip: tooltip
++      , translate: function (value) { return value; }
++      , utils: {
++        scaleMgdl: function (value) { return value; }
++        , toRoundedStr: function (value) { return String(value); }
++      }
++    };
++    return { client: client, svg: svg, tooltip: tooltip };
++  }
++
++  function mealTooltip (fields) {
++    var t = setup(false);
++    var treatment = Object.assign({ eventType: 'Meal Bolus', carbs: 45, mills: Date.now() }, fields);
++    require('../lib/client/renderer')(t.client, d3).drawTreatment(treatment, { scale: 2, showLabels: false, treatments: 1 }, 10, {});
++    t.client.chart.focus.select('.draggable-treatment').node()
++      .dispatchEvent(new env.window.MouseEvent('mouseover', { bubbles: true, clientX: 10, clientY: 10 }));
++    return t.tooltip.text();
++  }
++
++  it('shows kcal and kJ of a meal', function () {
++    mealTooltip({ protein: 20, fat: 15, kcal: 520, kj: 2176 }).should.containEql('Energy: 520 kcal (2176 kJ)');
++  });
++
++  it('shows no energy line when the meal has none', function () {
++    mealTooltip({ protein: 20 }).should.not.containEql('Energy');
++  });
++});
+diff --git a/views/partials/classic-dashboard.ejs b/views/partials/classic-dashboard.ejs
+index ce8a695..a83a71a 100644
+--- a/views/partials/classic-dashboard.ejs
++++ b/views/partials/classic-dashboard.ejs
+@@ -12,6 +12,7 @@
+             <span class="currentBG">---</span>
+             <span class="pill direction"></span>
+           </span>
++          <span class="secondBG" hidden></span>
+         </div>
+         <ul class="dropdown-menu" id="silenceBtn"></ul>
+         <div class="majorPills"></div>
+diff --git a/views/partials/modern-dashboard.ejs b/views/partials/modern-dashboard.ejs
+index 62a50ef..97ec2f4 100644
+--- a/views/partials/modern-dashboard.ejs
++++ b/views/partials/modern-dashboard.ejs
+@@ -18,6 +18,7 @@
+           <span class="pill direction"></span>
+         </span>
+         <span class="modern-glucose-unit"></span>
++        <span class="secondBG" hidden></span>
+       </div>
+       <ul class="dropdown-menu" id="silenceBtn"></ul>
+       <div class="majorPills"></div>

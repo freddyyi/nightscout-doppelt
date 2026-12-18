@@ -1,0 +1,91 @@
+name: Nightscout mit doppelter BZ-Anzeige und Naehrwerten
+
+# Baut Nightscout (cgm-remote-monitor) an einem festen Commit mit dem Patch aus
+# patches/ und den deutschen Texten aus uebersetzungen.json.
+# Vor dem Bau laufen die Tests, die keine Datenbank brauchen.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit von nightscout/cgm-remote-monitor, muss zum Patch passen"
+        required: true
+        default: "11ae569feaa2550ec404dc10d8918a826792bb23"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Commit pruefen
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Bitte den vollen Commit (40 Zeichen) angeben"; exit 1; }
+
+      - name: Patch holen
+        uses: actions/checkout@v5
+        with:
+          path: eigenes
+
+      - name: Nightscout holen
+        uses: actions/checkout@v5
+        with:
+          repository: nightscout/cgm-remote-monitor
+          ref: ${{ inputs.commit }}
+          path: nightscout
+          persist-credentials: false
+
+      - name: Patch und Texte anwenden
+        working-directory: nightscout
+        run: |
+          git apply --check ../eigenes/patches/nightscout-doppelt.patch || { echo "::error::Der Patch passt nicht zu $COMMIT und muss angepasst werden."; exit 1; }
+          git apply ../eigenes/patches/nightscout-doppelt.patch
+          python3 ../eigenes/werkzeuge/uebersetzungen.py ../eigenes/uebersetzungen.json .
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Abhaengigkeiten installieren
+        working-directory: nightscout
+        run: npm ci --omit=optional --no-audit --no-fund
+
+      - name: Tests ohne Datenbank
+        working-directory: nightscout
+        env:
+          NODE_ENV: test
+        run: |
+          node node_modules/mocha/bin/mocha.js --timeout 8000 --require ./tests/hooks.js --exit \
+            tests/extra-display.test.js tests/client.*.test.js tests/language*.test.js tests/report*.test.js \
+            tests/settings.test.js tests/display-settings.test.js tests/units.test.js tests/glucosedistribution.test.js \
+            tests/client-core/*.test.js
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image bauen und hochladen
+        working-directory: nightscout
+        run: |
+          version=$(node -p "require('./package.json').version")
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nightscout-doppelt:${version}-${COMMIT:0:7}"
+          rm -rf node_modules
+          docker buildx build --platform linux/amd64 --file Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            --tag "$image" --push .
+          {
+            echo "Fertig. Image fuer Portainer:"
+            echo
+            echo '```'
+            echo "$image"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
